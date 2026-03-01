@@ -1,0 +1,446 @@
+using System;
+using System.Collections.Generic;
+using GTA;
+using GTA.Native;
+using GTA.Math;
+using System.Windows.Forms;
+using NativeUI;
+
+public class ConvoysBodyguardsTrainFinal : Script
+{
+    private MenuPool menuPool;
+    private UIMenu mainMenu;
+    private UIMenu deleteMenu;
+    private UIMenu actionsEachVehicleMenu;
+    private UIMenu actionsAllVehiclesMenu;
+    private UIMenu selectVehicleForActionMenu;
+    private UIMenu operationsSpecialesMenu;
+
+    private List<Vehicle> convoyVehicles = new List<Vehicle>();
+    private List<GuardInfo> guardsInfo = new List<GuardInfo>();
+    private List<Blip> convoyBlips = new List<Blip>();
+    private List<Vehicle> vehiclesEscorting = new List<Vehicle>();
+    private Dictionary<Vehicle, int> vehicleDrivingStyle = new Dictionary<Vehicle, int>();
+
+    private List<Vehicle> policeHelicopters = new List<Vehicle>();
+    private List<Ped> heliBodyguards = new List<Ped>();
+    private List<Ped> heliPilots = new List<Ped>();
+
+    private bool patrouilleActive = false;
+    private bool renfortActive = false;
+
+    private bool keyPressed = false;
+    private bool playerInVehicleLastTick = false;
+    private Vehicle selectedVehicleForAction;
+
+    private class GuardInfo
+    {
+        public Ped Ped;
+        public Vehicle Vehicle;
+        public VehicleSeat Seat;
+
+        public GuardInfo(Ped ped, Vehicle veh, VehicleSeat seat)
+        {
+            Ped = ped;
+            Vehicle = veh;
+            Seat = seat;
+        }
+    }
+
+    public ConvoysBodyguardsTrainFinal()
+    {
+        Tick += OnTick;
+        Aborted += OnAbort;
+
+        menuPool = new MenuPool();
+
+        // ===== Menu principal =====
+        mainMenu = new UIMenu("Convoy Bodyguards", "Sélectionnez un véhicule à cloner");
+        menuPool.Add(mainMenu);
+        for (int i = 1; i <= 5; i++)
+            mainMenu.AddItem(new UIMenuItem($"Véhicule {i} ({GetColorName(i)})"));
+
+        mainMenu.AddItem(new UIMenuItem("Supprimer un véhicule..."));
+        mainMenu.AddItem(new UIMenuItem("Actions de chaque véhicule"));
+        mainMenu.AddItem(new UIMenuItem("Actions pour tous les véhicules"));
+        mainMenu.AddItem(new UIMenuItem("Opérations Spéciales"));
+        mainMenu.RefreshIndex();
+
+        // ===== Sous-menu suppression =====
+        deleteMenu = new UIMenu("Supprimer Véhicule", "Choisissez le véhicule à supprimer");
+        menuPool.Add(deleteMenu);
+        for (int i = 1; i <= 5; i++)
+            deleteMenu.AddItem(new UIMenuItem($"Véhicule {i} ({GetColorName(i)})"));
+        deleteMenu.AddItem(new UIMenuItem("Supprimer tous les véhicules"));
+        deleteMenu.RefreshIndex();
+
+        // ===== Sous-menu sélection véhicule pour actions individuelles =====
+        selectVehicleForActionMenu = new UIMenu("Sélection Véhicule", "Choisissez un véhicule à contrôler");
+        menuPool.Add(selectVehicleForActionMenu);
+
+        // ===== Sous-menu actions de chaque véhicule =====
+        actionsEachVehicleMenu = new UIMenu("Actions Véhicule", "Choisissez une action");
+        menuPool.Add(actionsEachVehicleMenu);
+
+        // ===== Sous-menu actions pour tous les véhicules =====
+        actionsAllVehiclesMenu = new UIMenu("Actions Tous Véhicules", "Choisissez une action pour tous");
+        menuPool.Add(actionsAllVehiclesMenu);
+
+        // ===== Sous-menu Opérations Spéciales =====
+        operationsSpecialesMenu = new UIMenu("Opérations Spéciales", "Commandes avancées du convoi");
+        menuPool.Add(operationsSpecialesMenu);
+        operationsSpecialesMenu.AddItem(new UIMenuItem("Partir en patrouille"));
+        operationsSpecialesMenu.AddItem(new UIMenuItem("Annuler la patrouille"));
+        operationsSpecialesMenu.AddItem(new UIMenuItem("Appeler renfort"));
+        operationsSpecialesMenu.AddItem(new UIMenuItem("Annuler renfort"));
+        operationsSpecialesMenu.AddItem(new UIMenuItem("Appeler renfort hélicoptère"));
+        operationsSpecialesMenu.AddItem(new UIMenuItem("Annuler renfort hélicoptère"));
+        operationsSpecialesMenu.RefreshIndex();
+
+        // ===== Actions véhicules existantes =====
+        string[] actions = {
+            "Démarrer le moteur","Éteindre le moteur","Allumer gyrophare","Éteindre gyrophare",
+            "Allumer sirène","Éteindre sirène","Bodyguards descendent","Bodyguards montent",
+            "Escorter le joueur","Aller au waypoint","Mode conduite : Tranquille",
+            "Mode conduite : Moyenne","Mode conduite : Agressive","Réparer le véhicule"
+        };
+
+        foreach (var act in actions)
+        {
+            actionsEachVehicleMenu.AddItem(new UIMenuItem(act));
+            actionsAllVehiclesMenu.AddItem(new UIMenuItem(act));
+        }
+
+        actionsEachVehicleMenu.RefreshIndex();
+        actionsAllVehiclesMenu.RefreshIndex();
+
+        // ===== Gestion des menus =====
+        mainMenu.OnItemSelect += (sender, item, index) =>
+        {
+            if (item.Text == "Supprimer un véhicule...") { mainMenu.Visible = false; deleteMenu.Visible = true; }
+            else if (item.Text == "Actions de chaque véhicule") { UpdateSelectVehicleForActionMenu(); mainMenu.Visible = false; selectVehicleForActionMenu.Visible = true; }
+            else if (item.Text == "Actions pour tous les véhicules") { mainMenu.Visible = false; actionsAllVehiclesMenu.Visible = true; }
+            else if (item.Text == "Opérations Spéciales") { mainMenu.Visible = false; operationsSpecialesMenu.Visible = true; }
+            else { SpawnConvoy(index + 1); }
+        };
+
+        deleteMenu.OnItemSelect += DeleteMenu_OnItemSelect;
+        selectVehicleForActionMenu.OnItemSelect += SelectVehicleForActionMenu_OnItemSelect;
+        actionsEachVehicleMenu.OnItemSelect += (sender, item, index) => { ApplyAction(selectedVehicleForAction, index); };
+        actionsAllVehiclesMenu.OnItemSelect += (sender, item, index) => { foreach (var v in convoyVehicles) ApplyAction(v, index); };
+
+        operationsSpecialesMenu.OnItemSelect += (sender, item, index) =>
+        {
+            switch (item.Text)
+            {
+                case "Partir en patrouille": StartAllPatrol(); break;
+                case "Annuler la patrouille": CancelAllPatrol(); break;
+                case "Appeler renfort": StartAllReinforcements(); break;
+                case "Annuler renfort": CancelAllReinforcements(); break;
+                case "Appeler renfort hélicoptère": SpawnPoliceHelicopterWithGuards(); break;
+                case "Annuler renfort hélicoptère": RemovePoliceHelicopterWithGuards(); break;
+            }
+        };
+
+        Notify("Convoy chargé ! Numpad 0 pour menu.");
+    }
+
+    // ===================== MENU EVENTS =====================
+    private void DeleteMenu_OnItemSelect(UIMenu sender, UIMenuItem item, int index)
+    {
+        if (item.Text == "Supprimer tous les véhicules")
+        {
+            foreach (var v in convoyVehicles) if (v.Exists()) v.Delete();
+            convoyVehicles.Clear();
+            foreach (var b in convoyBlips) if (b.Exists()) b.Delete();
+            convoyBlips.Clear();
+            foreach (var g in guardsInfo) if (g.Ped.Exists()) g.Ped.Delete();
+            guardsInfo.Clear();
+            vehiclesEscorting.Clear();
+            vehicleDrivingStyle.Clear();
+            Notify("Tous les véhicules ont été supprimés");
+        }
+        else if (index < convoyVehicles.Count)
+        {
+            Vehicle vehToDelete = convoyVehicles[index];
+            if (vehToDelete.Exists()) vehToDelete.Delete();
+            if (index < convoyBlips.Count && convoyBlips[index].Exists()) convoyBlips[index].Delete();
+            convoyBlips.RemoveAt(index);
+            guardsInfo.RemoveAll(g => { if (g.Vehicle == vehToDelete) { if (g.Ped.Exists()) g.Ped.Delete(); return true; } return false; });
+            convoyVehicles.RemoveAt(index);
+            vehiclesEscorting.Remove(vehToDelete);
+            vehicleDrivingStyle.Remove(vehToDelete);
+            Notify(item.Text + " supprimé");
+        }
+        deleteMenu.Visible = false;
+        mainMenu.Visible = true;
+    }
+
+    private void SelectVehicleForActionMenu_OnItemSelect(UIMenu sender, UIMenuItem item, int index)
+    {
+        if (index < convoyVehicles.Count)
+        {
+            selectedVehicleForAction = convoyVehicles[index];
+            selectVehicleForActionMenu.Visible = false;
+            actionsEachVehicleMenu.Visible = true;
+        }
+        else
+        {
+            Notify("Ce véhicule n'existe pas !");
+            selectVehicleForActionMenu.Visible = false;
+            mainMenu.Visible = true;
+        }
+    }
+
+    // ===================== TICK / ABORT =====================
+    private void OnTick(object sender, EventArgs e)
+    {
+        menuPool.ProcessMenus();
+        if (Game.IsKeyPressed(Keys.NumPad0))
+        {
+            if (!keyPressed) { mainMenu.Visible = !mainMenu.Visible; keyPressed = true; }
+        }
+        else keyPressed = false;
+
+        UpdateConvoy();
+        UpdateBodyguardsMount();
+    }
+
+    private void OnAbort(object sender, EventArgs e)
+    {
+        foreach (var g in guardsInfo) if (g.Ped.Exists()) g.Ped.Delete();
+        foreach (var v in convoyVehicles) if (v.Exists()) v.Delete();
+        foreach (var b in convoyBlips) if (b.Exists()) b.Delete();
+        RemovePoliceHelicopterWithGuards();
+    }
+
+    // ===================== UTILITAIRES =====================
+    private void Notify(string text)
+    {
+        Function.Call(Hash.BEGIN_TEXT_COMMAND_THEFEED_POST, "STRING");
+        Function.Call(Hash.ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME, text);
+        Function.Call(Hash.END_TEXT_COMMAND_THEFEED_POST_TICKER, false, true);
+    }
+
+    private void UpdateSelectVehicleForActionMenu()
+    {
+        selectVehicleForActionMenu.Clear();
+        for (int i = 0; i < convoyVehicles.Count; i++)
+        {
+            selectVehicleForActionMenu.AddItem(new UIMenuItem($"Véhicule {i + 1} ({GetColorName(i + 1)})"));
+        }
+        selectVehicleForActionMenu.RefreshIndex();
+    }
+
+    private string GetColorName(int index)
+    {
+        switch (index)
+        {
+            case 1: return "Bleu";
+            case 2: return "Rouge";
+            case 3: return "Vert";
+            case 4: return "Jaune";
+            case 5: return "Violet";
+            default: return "Blanc";
+        }
+    }
+
+    private BlipColor GetBlipColor(int index)
+    {
+        switch (index)
+        {
+            case 1: return BlipColor.Blue;
+            case 2: return BlipColor.Red;
+            case 3: return BlipColor.Green;
+            case 4: return BlipColor.Yellow;
+            case 5: return BlipColor.Purple;
+            default: return BlipColor.White;
+        }
+    }
+
+    // ===================== SPAWN VEHICULES =====================
+    private void SpawnConvoy(int vehicleIndex)
+    {
+        Ped player = Game.Player.Character;
+        if (!player.IsInVehicle()) { Notify("Vous devez être dans un véhicule !"); return; }
+        Vehicle playerVeh = player.CurrentVehicle;
+        Model vehModel = playerVeh.Model;
+        if (!vehModel.IsLoaded) { vehModel.Request(5000); while (!vehModel.IsLoaded) Script.Yield(); }
+
+        float distance = 15f;
+        Vector3 spawnPos = playerVeh.Position - playerVeh.ForwardVector * distance * vehicleIndex;
+
+        Vehicle clone = World.CreateVehicle(vehModel, spawnPos, playerVeh.Heading);
+        clone.PlaceOnGround();
+        Function.Call(Hash.SET_VEHICLE_ENGINE_ON, clone.Handle, true, true, true);
+        Function.Call(Hash.SET_VEHICLE_LIGHTS, clone.Handle, 0);
+
+        convoyVehicles.Add(clone);
+        vehicleDrivingStyle[clone] = 786603;
+        SpawnGuardsInsideVehicle(clone, player);
+
+        Blip blip = clone.AddBlip();
+        blip.Sprite = BlipSprite.PersonalVehicleCar;
+        blip.Color = GetBlipColor(vehicleIndex);
+        blip.Name = "Convoy Véhicule " + vehicleIndex;
+        convoyBlips.Add(blip);
+
+        Notify($"Véhicule {vehicleIndex} cloné");
+    }
+
+    private void SpawnGuardsInsideVehicle(Vehicle vehicle, Ped player)
+    {
+        Model pedModel = player.Model;
+        if (!pedModel.IsLoaded) { pedModel.Request(5000); while (!pedModel.IsLoaded) Script.Yield(); }
+
+        VehicleSeat[] seats = { VehicleSeat.Driver, VehicleSeat.Passenger, VehicleSeat.LeftRear, VehicleSeat.RightRear };
+        foreach (var seat in seats)
+        {
+            if (!vehicle.IsSeatFree(seat)) continue;
+            Ped guard = World.CreatePed(pedModel, vehicle.Position + new Vector3(0, 0, 1));
+            CopyAppearance(player, guard);
+            guard.SetIntoVehicle(vehicle, seat);
+            guardsInfo.Add(new GuardInfo(guard, vehicle, seat));
+        }
+    }
+
+    private void CopyAppearance(Ped source, Ped target)
+    {
+        for (int i = 0; i <= 11; i++)
+        {
+            int drawable = Function.Call<int>(Hash.GET_PED_DRAWABLE_VARIATION, source.Handle, i);
+            int texture = Function.Call<int>(Hash.GET_PED_TEXTURE_VARIATION, source.Handle, i);
+            Function.Call(Hash.SET_PED_COMPONENT_VARIATION, target.Handle, i, drawable, texture, 0);
+        }
+        for (int i = 0; i <= 7; i++)
+        {
+            int propIndex = Function.Call<int>(Hash.GET_PED_PROP_INDEX, source.Handle, i);
+            int propTexture = Function.Call<int>(Hash.GET_PED_PROP_TEXTURE_INDEX, source.Handle, i);
+            if (propIndex != -1) Function.Call(Hash.SET_PED_PROP_INDEX, target.Handle, i, propIndex, propTexture, true);
+            else Function.Call(Hash.CLEAR_PED_PROP, target.Handle, i);
+        }
+    }
+
+    // ===================== ACTIONS VEHICULE =====================
+    private void ApplyAction(Vehicle targetVehicle, int actionIndex)
+    {
+        if (targetVehicle == null || !targetVehicle.Exists()) return;
+        GuardInfo driverInfo = guardsInfo.Find(g => g.Vehicle == targetVehicle && g.Seat == VehicleSeat.Driver);
+        if (driverInfo == null) return;
+
+        Ped driver = driverInfo.Ped;
+        switch (actionIndex)
+        {
+            case 0: Function.Call(Hash.SET_VEHICLE_ENGINE_ON, targetVehicle.Handle, true, true, true); Function.Call(Hash.SET_VEHICLE_LIGHTS, targetVehicle.Handle, 0); break;
+            case 1: Function.Call(Hash.SET_VEHICLE_ENGINE_ON, targetVehicle.Handle, false, true, true); Function.Call(Hash.SET_VEHICLE_LIGHTS, targetVehicle.Handle, 1); Function.Call(Hash.SET_VEHICLE_SIREN, targetVehicle.Handle, false); break;
+            case 2: case 4: Function.Call(Hash.SET_VEHICLE_SIREN, targetVehicle.Handle, true); break;
+            case 3: case 5: Function.Call(Hash.SET_VEHICLE_SIREN, targetVehicle.Handle, false); break;
+            case 6: foreach (var g in guardsInfo) if (g.Vehicle == targetVehicle && g.Ped.IsInVehicle()) g.Ped.Task.LeaveVehicle(targetVehicle, true); break;
+            case 7: foreach (var g in guardsInfo) if (g.Vehicle == targetVehicle && !g.Ped.IsInVehicle()) g.Ped.Task.EnterVehicle(targetVehicle, g.Seat, 10000, PedMoveBlendRatio.Walk, EnterVehicleFlags.None, ""); break;
+            case 8: if (!vehiclesEscorting.Contains(targetVehicle)) vehiclesEscorting.Add(targetVehicle); Notify("Véhicule " + (convoyVehicles.IndexOf(targetVehicle) + 1) + " en mode escorte"); break;
+            case 9: if (!Game.IsWaypointActive) { Notify("Aucun waypoint actif !"); return; } Vector3 wp = World.WaypointBlip.Position; vehiclesEscorting.Remove(targetVehicle); driver.Task.ClearAll(); Function.Call(Hash.SET_VEHICLE_ENGINE_ON, targetVehicle.Handle, true, true, true); int style = vehicleDrivingStyle.ContainsKey(targetVehicle) ? vehicleDrivingStyle[targetVehicle] : 786603; Function.Call(Hash.TASK_VEHICLE_DRIVE_TO_COORD_LONGRANGE, driver.Handle, targetVehicle.Handle, wp.X, wp.Y, wp.Z, 25f, style, 20f); Notify("Véhicule en route vers le waypoint"); break;
+            case 10: vehicleDrivingStyle[targetVehicle] = 786603; Notify($"Véhicule {convoyVehicles.IndexOf(targetVehicle) + 1} : conduite tranquille"); break;
+            case 11: vehicleDrivingStyle[targetVehicle] = 262576; Notify($"Véhicule {convoyVehicles.IndexOf(targetVehicle) + 1} : conduite moyenne"); break;
+            case 12: vehicleDrivingStyle[targetVehicle] = 1074528293; Notify($"Véhicule {convoyVehicles.IndexOf(targetVehicle) + 1} : conduite agressive"); break;
+            case 13: targetVehicle.Repair(); Notify($"Véhicule {convoyVehicles.IndexOf(targetVehicle) + 1} réparé"); break;
+        }
+    }
+
+    // ===================== CONVOY UPDATE =====================
+    private void UpdateConvoy()
+    {
+        Ped player = Game.Player.Character;
+        if (!player.IsInVehicle()) return;
+        Vehicle lead = player.CurrentVehicle;
+        if (!lead.Exists()) return;
+
+        Vehicle previousVehicle = lead;
+        foreach (var vehicle in convoyVehicles)
+        {
+            if (!vehicle.Exists()) continue;
+            GuardInfo driverInfo = guardsInfo.Find(g => g.Vehicle == vehicle && g.Seat == VehicleSeat.Driver);
+            if (driverInfo == null) continue;
+            Ped driver = driverInfo.Ped;
+            if (!driver.Exists() || !driver.IsInVehicle()) continue;
+            if (!vehicle.IsEngineRunning) Function.Call(Hash.SET_VEHICLE_ENGINE_ON, vehicle.Handle, true, true, true);
+            if (vehiclesEscorting.Contains(vehicle))
+            {
+                Vector3 targetPos = previousVehicle.Position - previousVehicle.ForwardVector * 5f;
+                int drivingStyle = vehicleDrivingStyle.ContainsKey(vehicle) ? vehicleDrivingStyle[vehicle] : 786603;
+                Function.Call(Hash.TASK_VEHICLE_DRIVE_TO_COORD, driver.Handle, vehicle.Handle,
+                    targetPos.X, targetPos.Y, targetPos.Z, 20f, 1, vehicle.Model.Hash, drivingStyle, 5f, 5f);
+            }
+            previousVehicle = vehicle;
+        }
+    }
+
+    private void UpdateBodyguardsMount()
+    {
+        bool playerInVehicle = Game.Player.Character.IsInVehicle();
+        if (playerInVehicle != playerInVehicleLastTick)
+        {
+            foreach (var info in guardsInfo)
+            {
+                if (!info.Ped.Exists() || !info.Vehicle.Exists()) continue;
+                info.Ped.Task.ClearAllImmediately();
+                if (!playerInVehicle) { if (info.Ped.IsInVehicle()) info.Ped.Task.LeaveVehicle(info.Vehicle, true); }
+                else { if (!info.Ped.IsInVehicle()) info.Ped.Task.EnterVehicle(info.Vehicle, info.Seat, 10000, PedMoveBlendRatio.Walk, EnterVehicleFlags.None, ""); }
+            }
+            playerInVehicleLastTick = playerInVehicle;
+        }
+    }
+
+    // ===================== OPÉRATIONS SPÉCIALES =====================
+    private void StartAllPatrol() { patrouilleActive = true; foreach (var v in convoyVehicles) if (v.Exists()) StartPatrol(v); Notify("Convoi en patrouille"); }
+    private void CancelAllPatrol() { patrouilleActive = false; foreach (var v in convoyVehicles) if (v.Exists()) AggressiveEscortPlayer(v); Notify("Patrouille annulée"); }
+    private void StartAllReinforcements() { renfortActive = true; foreach (var v in convoyVehicles) if (v.Exists()) { Function.Call(Hash.SET_VEHICLE_SIREN, v.Handle, true); Function.Call(Hash.SET_VEHICLE_ENGINE_ON, v.Handle, true, true, true); AggressiveEscortPlayer(v); } Notify("Renfort activé"); }
+    private void CancelAllReinforcements() { renfortActive = false; foreach (var v in convoyVehicles) if (v.Exists()) { Function.Call(Hash.SET_VEHICLE_SIREN, v.Handle, false); StartPatrol(v); } Notify("Renfort annulé"); }
+
+    private void StartPatrol(Vehicle veh) { if (!veh.Exists()) return; var driver = guardsInfo.Find(g => g.Vehicle == veh && g.Seat == VehicleSeat.Driver)?.Ped; if (driver != null) Function.Call(Hash.TASK_VEHICLE_DRIVE_WANDER, driver.Handle, veh.Handle, 15f, 786603); }
+    private void AggressiveEscortPlayer(Vehicle veh) { if (!veh.Exists()) return; var driver = guardsInfo.Find(g => g.Vehicle == veh && g.Seat == VehicleSeat.Driver)?.Ped; if (driver != null) { driver.Task.ClearAll(); Function.Call(Hash.TASK_VEHICLE_DRIVE_TO_COORD_LONGRANGE, driver.Handle, veh.Handle, Game.Player.Character.Position.X, Game.Player.Character.Position.Y, Game.Player.Character.Position.Z, 25f, 1074528293, 20f); } }
+
+    // ===================== HÉLICOPTÈRE POLICE =====================
+    private void SpawnPoliceHelicopterWithGuards()
+    {
+        Ped player = Game.Player.Character;
+        Vector3 spawnPos = player.Position + player.ForwardVector * 20 + new Vector3(0, 0, 10);
+
+        Model heliModel = new Model("polmav");
+        if (!heliModel.IsLoaded) { heliModel.Request(5000); while (!heliModel.IsLoaded) Script.Yield(); }
+
+        Vehicle heli = World.CreateVehicle(heliModel, spawnPos, player.Heading);
+        policeHelicopters.Add(heli);
+
+        // Pilote
+        Ped pilot = World.CreatePed(PedHash.Cop01SMY, heli.Position + new Vector3(0,0,1));
+        pilot.SetIntoVehicle(heli, VehicleSeat.Driver);
+        heliPilots.Add(pilot);
+
+        // 4 bodyguards
+        Model pedModel = Game.Player.Character.Model;
+        if (!pedModel.IsLoaded) { pedModel.Request(5000); while (!pedModel.IsLoaded) Script.Yield(); }
+
+        VehicleSeat[] seats = { VehicleSeat.Passenger, VehicleSeat.LeftRear, VehicleSeat.RightRear, VehicleSeat.RightFront };
+        foreach (var seat in seats)
+        {
+            Ped guard = World.CreatePed(pedModel, heli.Position + new Vector3(0,0,1));
+            CopyAppearance(Game.Player.Character, guard);
+            guard.SetIntoVehicle(heli, seat);
+            heliBodyguards.Add(guard);
+        }
+
+        Function.Call(Hash.TASK_HELI_MISSION, pilot.Handle, heli.Handle, 0, player.CurrentVehicle.Exists() ? player.CurrentVehicle.Handle : player.Handle, 0f, 0f, 0f, 6, 30f, 10f, 100f, 0, 50f, 1);
+        Notify("Hélicoptère de renfort arrivé !");
+    }
+
+    private void RemovePoliceHelicopterWithGuards()
+    {
+        foreach (var ped in heliBodyguards) if (ped.Exists()) ped.Delete();
+        heliBodyguards.Clear();
+        foreach (var pilot in heliPilots) if (pilot.Exists()) pilot.Delete();
+        heliPilots.Clear();
+        foreach (var heli in policeHelicopters) if (heli.Exists()) heli.Delete();
+        policeHelicopters.Clear();
+        Notify("Renfort hélicoptère annulé !");
+    }
+}
